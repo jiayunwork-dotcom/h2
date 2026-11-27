@@ -191,6 +191,76 @@ taking any other active, unprompted action on the connection. In this instance,
 you'll want to make all the relevant ``send_*`` calls, and *then* call
 :meth:`data_to_send <h2.connection.H2Connection.data_to_send>`.
 
+Queued, Weighted DATA
+~~~~~~~~~~~~~~~~~~~~~
+
+The ordinary :meth:`send_data <h2.connection.H2Connection.send_data>` method
+does not buffer: it builds exactly the frames you ask for, and raises if they
+would violate flow control or the maximum frame size. This is fine when you
+control when each stream writes. It is a poor fit, however, when several
+streams are producing data concurrently and one of them has a flow control
+window the peer never replenishes: a naive implementation either blocks the
+whole connection on that one stream, or has to implement its own slicing and
+scheduling.
+
+For that case, h2 provides a small internal queue and a weighted-fair
+scheduler:
+
+* :meth:`queue_data <h2.connection.H2Connection.queue_data>` appends payload
+  to a per-stream queue. No frames are built and nothing is deducted from
+  either flow control window.
+* :meth:`set_data_weight <h2.connection.H2Connection.set_data_weight>` sets a
+  per-stream scheduling weight between ``1`` and ``256``. This is a purely
+  local hint and is unrelated to the RFC 7540 priority tree (and sends no
+  ``PRIORITY`` frame).
+* :meth:`advance_data <h2.connection.H2Connection.advance_data>` takes a
+  payload-byte budget ``N`` and emits DATA frames into the normal outbound
+  buffer until that budget is exhausted, the queues are empty, or every stream
+  is flow-control blocked. Frames are still retrieved with
+  :meth:`data_to_send <h2.connection.H2Connection.data_to_send>`.
+
+Each ``advance_data`` call slices frames by the connection window, the stream
+window and :data:`max_outbound_frame_size
+<h2.connection.H2Connection.max_outbound_frame_size>`. Streams whose window is
+zero, or has been driven negative by a ``SETTINGS_INITIAL_WINDOW_SIZE``
+reduction, are skipped while other writable streams continue to make progress.
+Both windows are debited only for bytes actually emitted.
+
+Data queued on a stream is delivered in the order it was supplied. The
+queuing is shared with the older entry points: calling :meth:`send_data
+<h2.connection.H2Connection.send_data>` or :meth:`end_stream
+<h2.connection.H2Connection.end_stream>` while a stream has queued data appends
+behind it rather than overtaking it. An ``END_STREAM`` marker is only written to
+the wire when the final byte is actually emitted (or, for an empty body, the
+marker frame itself). Once an ``END_STREAM`` marker is queued, no more data may
+be queued on that stream. If a stream is reset, either locally or by the peer,
+everything still queued for it is discarded and cannot be revived by later
+``WINDOW_UPDATE`` frames.
+
+Fairness
+^^^^^^^^
+
+Scheduling is weighted-fair queueing. Each stream carries a virtual finish
+time, the total payload it has emitted divided by its weight, stored as an
+exact rational (not a float, so there is no drift). ``advance_data`` always
+serves the stream with the smallest finish time. Consequently, while two
+streams are both continuously backlogged and writable, the difference between
+their emitted-payload-per-unit-weight is bounded by a single maximum-size
+frame ``F``. The accounting is *cumulative*: it is never reset between
+``advance_data`` calls, so the bound holds even if you advance one byte at a
+time. Note that streams served earlier necessarily receive more absolute bytes
+than streams served later, so at any instant the bound is on the *weighted*
+service, not on raw byte totals.
+
+The state this costs is modest: one heap entry per backlogged stream (ordered
+by an exact ``Fraction`` key), plus a per-stream count of emitted payload
+bytes. Entries are inserted when a stream first gets queued data or is
+unblocked, and removed as queues drain; stale entries left by weight changes or
+resets are discarded lazily when they reach the top of the heap. A
+``WINDOW_UPDATE`` or a growing ``SETTINGS_INITIAL_WINDOW_SIZE`` re-schedules
+every stream that still has queued data, which is O(n) in the number of
+backlogged streams but only happens on those relatively rare events.
+
 Headers
 -------
 

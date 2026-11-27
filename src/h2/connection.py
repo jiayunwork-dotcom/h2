@@ -7,7 +7,9 @@ An implementation of a HTTP/2 connection.
 from __future__ import annotations
 
 import base64
+import heapq
 from enum import Enum, IntEnum
+from fractions import Fraction
 from typing import TYPE_CHECKING, Any, Callable
 
 from hpack.exceptions import HPACKError, OversizedHeaderListError
@@ -398,6 +400,30 @@ class H2Connection:
         self._inbound_flow_control_window_manager = WindowManager(
             max_window_size=self.local_settings.initial_window_size,
         )
+
+        # Weighted-fair scheduling state for queued outbound DATA.
+        #
+        # Each stream that has queued data is a member of a heap keyed on its
+        # *virtual finish time*: the cumulative payload it has emitted divided
+        # by its weight. The stream with the smallest key is served next. This
+        # is the standard Weighted Fair Queueing (start-time fair queueing)
+        # construction: it bounds the difference between any two continuously
+        # backlogged streams' served-payload-per-unit-weight by one maximum
+        # frame, without ever silently equalising weights.
+        #
+        # Heap entries are tuples of (finish_time, stream_id, generation). The
+        # generation identifies the entry as current: a weight change or a
+        # re-queue bumps the stream's generation and pushes a fresh entry,
+        # leaving any older entry to be discarded as stale when it surfaces.
+        # This keeps a weight change O(log n) rather than a full reheapify.
+        self._data_scheduler_heap: list[tuple[Fraction, int, int]] = []
+
+        # Per-stream generation counter and the identity of the heap entry
+        # currently considered live for that stream. ``heap_ids[stream_id]``
+        # is the generation of the entry that must be honoured; any other
+        # entry for the stream is stale and ignored.
+        self._data_scheduler_generation: dict[int, int] = {}
+        self._data_scheduler_live: dict[int, int] = {}
 
         # When in doubt use dict-dispatch.
         self._frame_dispatch_table: dict[type[Frame], Callable] = {  # type: ignore
@@ -874,6 +900,19 @@ class H2Connection:
         self.config.logger.debug(
             "Send data on stream ID %d with len %d", stream_id, len(data),
         )
+        stream = self.streams[stream_id]
+
+        # If the stream already has queued DATA, the new bytes must not
+        # overtake it. Append them to the queue instead of emitting now.
+        if stream.has_queued_data:
+            if pad_length is not None:
+                msg = "Cannot pad data that is queued behind unsent DATA."
+                raise ProtocolError(msg)
+            self.state_machine.process_input(ConnectionInputs.SEND_DATA)
+            stream.send_data(data, end_stream, pad_length=None)
+            self._schedule_stream(stream)
+            return
+
         frame_size = len(data)
         if pad_length is not None:
             if not isinstance(pad_length, int):
@@ -896,7 +935,7 @@ class H2Connection:
             raise FrameTooLargeError(msg)
 
         self.state_machine.process_input(ConnectionInputs.SEND_DATA)
-        frames = self.streams[stream_id].send_data(
+        frames = stream.send_data(
             data, end_stream, pad_length=pad_length,
         )
 
@@ -916,14 +955,250 @@ class H2Connection:
         This method ends a stream by sending an empty DATA frame on that stream
         with the ``END_STREAM`` flag set.
 
+        If DATA is already queued on the stream (see :meth:`queue_data
+        <h2.connection.H2Connection.queue_data>`), the END_STREAM marker is
+        queued behind it rather than being emitted immediately.
+
         :param stream_id: The ID of the stream to end.
         :type stream_id: ``int``
         :returns: Nothing
         """
         self.config.logger.debug("End stream ID %d", stream_id)
         self.state_machine.process_input(ConnectionInputs.SEND_DATA)
-        frames = self.streams[stream_id].end_stream()
+        stream = self.streams[stream_id]
+        frames = stream.end_stream()
         self._prepare_for_sending(frames)
+        if stream.has_queued_data:
+            self._schedule_stream(stream)
+
+    def queue_data(self,
+                   stream_id: int,
+                   data: bytes | memoryview,
+                   end_stream: bool = False) -> None:
+        """
+        Queue outbound DATA on a stream for later, fairly scheduled, emission.
+
+        Unlike :meth:`send_data <h2.connection.H2Connection.send_data>`, this
+        method never builds a frame immediately and never applies flow
+        control. The bytes are held until :meth:`advance_data
+        <h2.connection.H2Connection.advance_data>` is called. At that point
+        the connection emits DATA frames of at most
+        :data:`max_outbound_frame_size
+        <h2.connection.H2Connection.max_outbound_frame_size>` payload bytes,
+        sliced by both the connection and the stream flow control windows,
+        and apportioned between streams according to their scheduling
+        weights.
+
+        Data queued on a stream is always emitted in the order it was
+        supplied, whether it was supplied through this method, through
+        :meth:`send_data <h2.connection.H2Connection.send_data>`, or through
+        :meth:`end_stream <h2.connection.H2Connection.end_stream>` while data
+        was already queued. An ``END_STREAM`` marker queued here is applied to
+        the wire only when the final byte (or, for an empty body, the marker
+        frame itself) is actually emitted.
+
+        :param stream_id: The ID of the stream on which to queue the data.
+        :type stream_id: ``int``
+        :param data: The bytes to queue.
+        :type data: ``bytes``
+        :param end_stream: (optional) Whether to queue an END_STREAM marker
+            behind these bytes. Defaults to ``False``.
+        :type end_stream: ``bool``
+        :raises ProtocolError: If the stream is not able to send data, or if
+            an END_STREAM marker has already been queued on the stream.
+        """
+        self.config.logger.debug(
+            "Queue data on stream ID %d with len %d", stream_id, len(data),
+        )
+        self.state_machine.process_input(ConnectionInputs.SEND_DATA)
+        stream = self._get_stream_by_id(stream_id)
+        stream.queue_data(data, end_stream=end_stream)
+        self._schedule_stream(stream)
+
+    def set_data_weight(self, stream_id: int, weight: int) -> None:
+        """
+        Set the scheduling weight used for queued outbound DATA on a stream.
+
+        The weight controls how :meth:`advance_data
+        <h2.connection.H2Connection.advance_data>` apportions available
+        payload budget between streams that have queued data. It is a purely
+        local scheduling hint: it is unrelated to the RFC 7540 priority tree
+        and sends no frames.
+
+        :param stream_id: The ID of the stream whose weight to set.
+        :type stream_id: ``int``
+        :param weight: An integer between ``1`` and ``256`` inclusive. The
+            default for a new stream is ``1``.
+        :type weight: ``int``
+        :raises ValueError: If ``weight`` is not an integer in ``1..256``.
+        """
+        if isinstance(weight, bool) or not isinstance(weight, int):
+            msg = "data weight must be an int"
+            raise TypeError(msg)
+        if not 1 <= weight <= 256:
+            msg = "data weight must be within range: [1, 256]"
+            raise ValueError(msg)
+
+        stream = self._get_stream_by_id(stream_id)
+        if stream.data_weight == weight:
+            return
+        stream.data_weight = weight
+        # Rebuild the heap entry so future ordering reflects the new weight.
+        # The previous entry is invalidated (its generation is superseded) and
+        # is discarded when it reaches the top of the heap.
+        self._reschedule_stream(stream)
+
+    def advance_data(self, budget: int) -> int:
+        """
+        Emit queued DATA frames, up to ``budget`` payload bytes in total.
+
+        This is the "pump" that turns :meth:`queue_data
+        <h2.connection.H2Connection.queue_data>` into actual frames. Each call
+        emits zero or more DATA frames into the normal outbound buffer (see
+        :meth:`data_to_send <h2.connection.H2Connection.data_to_send>`),
+        choosing between streams with queued data according to their
+        scheduling weights.
+
+        ``budget`` counts payload bytes only. A frame is emitted whole, so a
+        single call may emit at most ``budget`` bytes of payload across all
+        frames; the number of *frames* is not limited. Every frame's payload
+        is at most :data:`max_outbound_frame_size
+        <h2.connection.H2Connection.max_outbound_frame_size>` and is further
+        limited by the connection and stream flow control windows. A stream
+        whose flow control window is zero (or has been driven negative by a
+        ``SETTINGS_INITIAL_WINDOW_SIZE`` reduction) is skipped and does not
+        prevent other streams from progressing.
+
+        Both flow control windows are debited only for payload actually
+        emitted; nothing is reserved at queue time.
+
+        :param budget: The maximum number of payload bytes to emit, as a
+            positive integer.
+        :type budget: ``int``
+        :returns: The number of payload bytes actually emitted.
+        :rtype: ``int``
+        """
+        if isinstance(budget, bool) or not isinstance(budget, int):
+            msg = "budget must be an int"
+            raise TypeError(msg)
+        if budget <= 0:
+            msg = "budget must be a positive integer"
+            raise ValueError(msg)
+
+        emitted = 0
+        while emitted < budget:
+            if not self._data_scheduler_heap:
+                break
+
+            _, stream_id, generation = heapq.heappop(self._data_scheduler_heap)
+            stream = self.streams.get(stream_id)
+
+            # Discard stale entries: the stream is gone or empty, or this entry
+            # has been superseded (weight change or re-queue).
+            if (
+                stream is None
+                or not stream.has_queued_data
+                or self._data_scheduler_live.get(stream_id) != generation
+            ):
+                continue
+
+            # This entry is the live one for the stream. It is consumed now;
+            # whether we re-push afterwards depends on the emission result.
+            del self._data_scheduler_live[stream_id]
+
+            frames, used = self._emit_scheduled_data(
+                stream, min(budget - emitted, self.max_outbound_frame_size),
+            )
+            if not frames:
+                # The stream cannot make progress right now (its own or the
+                # connection window is exhausted). It is out of the heap so it
+                # cannot spin; other writable streams still get their turn. A
+                # WINDOW_UPDATE or settings change re-schedules it. A
+                # zero-length END_STREAM marker is never blocked, so this only
+                # fires when there is payload we genuinely cannot send.
+                continue
+
+            emitted += used
+            self._prepare_for_sending(frames)
+
+            if stream.has_queued_data:
+                self._schedule_stream(stream)
+
+        self.config.logger.debug(
+            "Advanced queued DATA by %d bytes; outbound window is %d",
+            emitted, self.outbound_flow_control_window,
+        )
+        return emitted
+
+    def _schedule_stream(self, stream: H2Stream) -> None:
+        """
+        Insert a stream into the weighted scheduling heap, if it has queued
+        data and no live entry already.
+
+        The stream's cumulative scheduled payload divided by its weight is the
+        heap key: the stream with the smallest key (the one that has received
+        the least weighted service) is served first. Using an exact rational
+        rather than a float keeps the comparison exact even after millions of
+        one-byte advances.
+        """
+        stream_id = stream.stream_id
+        if not stream.has_queued_data:
+            self._data_scheduler_live.pop(stream_id, None)
+            return
+        if stream_id in self._data_scheduler_live:
+            return
+        generation = self._data_scheduler_generation.get(stream_id, 0) + 1
+        self._data_scheduler_generation[stream_id] = generation
+        self._data_scheduler_live[stream_id] = generation
+        key = Fraction(stream._data_bytes_scheduled, stream.data_weight)
+        heapq.heappush(
+            self._data_scheduler_heap,
+            (key, stream_id, generation),
+        )
+
+    def _reschedule_stream(self, stream: H2Stream) -> None:
+        """
+        Force a stream's heap entry to be rebuilt from its current weight.
+
+        Used after a weight change: the previous entry is invalidated by
+        bumping the generation, so it is discarded when it surfaces.
+        """
+        stream_id = stream.stream_id
+        self._data_scheduler_live.pop(stream_id, None)
+        self._schedule_stream(stream)
+
+    def _emit_scheduled_data(self, stream: H2Stream, max_payload: int) -> tuple[list[Frame], int]:
+        """
+        Emit a single DATA frame of queued data on ``stream``, respecting both
+        flow control windows and the maximum frame size.
+
+        Returns ``([], 0)`` if the stream cannot currently make progress.
+        """
+        window = min(
+            self.outbound_flow_control_window,
+            stream.outbound_flow_control_window,
+        )
+        # A non-positive window allows only a zero-length END_STREAM marker
+        # through: an empty DATA frame consumes no flow control. Payload is
+        # hard-limited to the window.
+        limit = min(max_payload, max(window, 0))
+        frames, used = stream._emit_queued_data(limit)
+        if used:
+            self.outbound_flow_control_window -= used
+            assert self.outbound_flow_control_window >= 0
+        return frames, used
+
+    def _wake_data_scheduler(self) -> None:
+        """
+        Re-schedule every stream that has queued data.
+
+        Called after changes that may have unblocked flow control (a
+        ``WINDOW_UPDATE`` or a ``SETTINGS_INITIAL_WINDOW_SIZE`` change), and
+        after the outbound frame size changes.
+        """
+        for stream in self.streams.values():
+            if stream.has_queued_data:
+                self._schedule_stream(stream)
 
     def increment_flow_control_window(self, increment: int, stream_id: int | None = None) -> None:
         """
@@ -1055,6 +1330,10 @@ class H2Connection:
         stream, try the :meth:`end_stream
         <h2.connection.H2Connection.end_stream>` method.
 
+        Any DATA still queued on the stream (by :meth:`queue_data
+        <h2.connection.H2Connection.queue_data>`, or appended through the
+        other sending entry points) is discarded and will never be emitted.
+
         :param stream_id: The ID of the stream to reset.
         :type stream_id: ``int``
         :param error_code: (optional) The error code to use to reset the
@@ -1067,7 +1346,19 @@ class H2Connection:
         self.state_machine.process_input(ConnectionInputs.SEND_RST_STREAM)
         stream = self._get_stream_by_id(stream_id)
         frames = stream.reset_stream(error_code)
+        self._discard_queued_stream_data(stream)
         self._prepare_for_sending(frames)
+
+    def _discard_queued_stream_data(self, stream: H2Stream) -> None:
+        """
+        Forget all queued outbound DATA for a stream.
+
+        Used when a stream is reset, either locally or by the remote peer.
+        """
+        stream.discard_queued_data()
+        # Invalidate any live heap entry; it is dropped as stale when it
+        # surfaces. Keeping the generation dict entry is harmless.
+        self._data_scheduler_live.pop(stream.stream_id, None)
 
     def close_connection(self,
                          error_code: ErrorCodes | int = 0,
@@ -1479,6 +1770,9 @@ class H2Connection:
                 delta,
             )
 
+        # Growing the window may have unblocked streams with queued data.
+        self._wake_data_scheduler()
+
     def _inbound_flow_control_change_from_settings(self, old_value: int | None, new_value: int) -> None:
         """
         Update remote flow control windows in response to a change in the value
@@ -1798,6 +2092,8 @@ class H2Connection:
                 frames, stream_events = stream.receive_window_update(
                     frame.window_increment,
                 )
+                if stream.has_queued_data:
+                    self._schedule_stream(stream)
             except StreamClosedError:
                 return [], events
         else:
@@ -1806,6 +2102,8 @@ class H2Connection:
                 self.outbound_flow_control_window,
                 frame.window_increment,
             )
+            # Any queued stream may now be able to make progress.
+            self._wake_data_scheduler()
 
             # FIXME: Should we split this into one event per active stream?
             window_updated_event = WindowUpdated(stream_id=0, delta=frame.window_increment)
@@ -1854,6 +2152,10 @@ class H2Connection:
             stream_events: list[Event] = []
         else:
             stream_frames, stream_events = stream.stream_reset(frame)
+            # A remote RST_STREAM invalidates anything still queued. This is
+            # unconditional: receiving RST_STREAM always drives the stream to
+            # CLOSED (or raises before we get here).
+            self._discard_queued_stream_data(stream)
 
         return stream_frames, events + stream_events
 

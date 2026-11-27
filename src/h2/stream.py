@@ -6,6 +6,7 @@ An implementation of a HTTP/2 stream.
 """
 from __future__ import annotations
 
+from collections import deque
 from enum import Enum, IntEnum
 from typing import TYPE_CHECKING, Any, Union, cast
 
@@ -91,6 +92,34 @@ class StreamClosedBy(Enum):
     RECV_END_STREAM = 1
     SEND_RST_STREAM = 2
     RECV_RST_STREAM = 3
+
+
+class _QueuedDataChunk:
+    """
+    A single queued chunk of outbound DATA.
+
+    The chunk stores the payload immutably and tracks an offset into it, so
+    that repeatedly emitting very small slices (for example one byte at a
+    time) does not require re-copying the unsent remainder. ``end_stream``
+    indicates that the END_STREAM flag must be attached to the final byte of
+    this chunk (which may be a zero-length chunk).
+    """
+
+    __slots__ = ("data", "end_stream", "offset")
+
+    def __init__(self, data: bytes, end_stream: bool) -> None:
+        self.data = data
+        self.end_stream = end_stream
+        self.offset = 0
+
+    @property
+    def remaining(self) -> int:
+        return len(self.data) - self.offset
+
+    def read(self, size: int) -> bytes:
+        chunk = self.data[self.offset:self.offset + size]
+        self.offset += size
+        return chunk
 
 
 # This array is initialized once, and is indexed by the stream states above.
@@ -798,6 +827,27 @@ class H2Stream:
         # The configuration for this stream.
         self.config = config
 
+        # Outbound DATA that has been queued for later emission by the
+        # connection's weighted scheduler. Bytes only leave this queue when
+        # they are turned into actual frames: nothing is deducted from either
+        # flow control window at enqueue time.
+        self._queued_data: deque[_QueuedDataChunk] = deque()
+
+        # Whether an END_STREAM marker has been queued but not yet emitted.
+        # Once set, no more DATA may be appended to the queue.
+        self._end_stream_queued = False
+
+        # The scheduling weight used for queued DATA (1..256). This is a
+        # local scheduling hint and is deliberately unrelated to the wire
+        # level HTTP/2 priority tree.
+        self.data_weight = 1
+
+        # Cumulative payload bytes emitted from the queue. Together with
+        # ``data_weight`` this is the "virtual time" used for weighted fair
+        # scheduling. Storing raw bytes keeps the comparison exact (no
+        # floating point drift) even when advancing one byte at a time.
+        self._data_bytes_scheduled = 0
+
     def __repr__(self) -> str:
         return f"<{type(self).__name__} id:{self.stream_id} state:{self.state_machine.state!r}>"
 
@@ -959,11 +1009,26 @@ class H2Stream:
         """
         Prepare some data frames. Optionally end the stream.
 
+        If data has already been queued on this stream via
+        :meth:`queue_data <h2.stream.H2Stream.queue_data>` (or by an earlier
+        call that itself found queued data), the new bytes are appended to
+        that queue instead of being emitted immediately. This preserves the
+        per-stream ordering guarantee: data can never overtake older queued
+        data. In that case no frames are returned, and the END_STREAM flag is
+        only applied when the final bytes are actually emitted.
+
         .. warning:: Does not perform flow control checks.
         """
         self.config.logger.debug(
             "Send data on %r with end stream set to %s", self, end_stream,
         )
+
+        if self._queued_data:
+            if pad_length is not None:
+                msg = "Cannot pad data that is queued behind unsent DATA."
+                raise ProtocolError(msg)
+            self.queue_data(data, end_stream=end_stream)
+            return []
 
         self.state_machine.process_input(StreamInputs.SEND_DATA)
 
@@ -980,18 +1045,157 @@ class H2Stream:
         self.outbound_flow_control_window -= df.flow_controlled_length
         assert self.outbound_flow_control_window >= 0
 
+        # Track every payload byte emitted on this stream, whether it went
+        # through the immediate path or the scheduler. It is part of the
+        # stream's weighted-fair-queueing virtual time.
+        self._data_bytes_scheduled += len(data)
+
         return [df]
 
     def end_stream(self) -> list[Frame]:
         """
         End a stream without sending data.
+
+        If there is data queued on this stream, an empty END_STREAM marker is
+        queued behind it instead of being emitted immediately.
         """
         self.config.logger.debug("End stream %r", self)
+
+        if self._queued_data:
+            self.queue_data(b"", end_stream=True)
+            return []
 
         self.state_machine.process_input(StreamInputs.SEND_END_STREAM)
         df = DataFrame(self.stream_id)
         df.flags.add("END_STREAM")
         return [df]
+
+    @property
+    def has_queued_data(self) -> bool:
+        """
+        Whether this stream has outbound DATA (or an END_STREAM marker) queued
+        and waiting to be emitted by the connection scheduler.
+        """
+        return bool(self._queued_data)
+
+    @property
+    def queued_data_length(self) -> int:
+        """
+        The number of payload bytes still queued for emission on this stream.
+        An empty END_STREAM marker contributes zero.
+        """
+        return sum(chunk.remaining for chunk in self._queued_data)
+
+    def queue_data(self, data: bytes | memoryview, end_stream: bool = False) -> None:
+        """
+        Queue outbound DATA on this stream without emitting any frames.
+
+        The bytes will be emitted later by the connection's weighted
+        scheduler. Nothing is deducted from either flow control window at
+        queue time.
+
+        An END_STREAM marker queued here is only applied to the wire when the
+        final bytes (or, for an empty marker, the marker frame itself) are
+        actually emitted. Once an END_STREAM marker has been queued, further
+        calls to queue data on this stream are rejected.
+
+        :param data: The bytes to queue.
+        :param end_stream: Whether to queue an END_STREAM marker behind these
+            bytes.
+        :raises ProtocolError: If the stream cannot send data, or if an
+            END_STREAM marker was already queued.
+        """
+        # Validate the stream state first: on a closed stream this raises
+        # StreamClosedError, which is a more precise diagnosis than the
+        # duplicate-END_STREAM check below.
+        self.state_machine.process_input(StreamInputs.SEND_DATA)
+
+        if self._end_stream_queued:
+            msg = f"Cannot queue data on stream {self.stream_id}: END_STREAM already queued."
+            raise ProtocolError(msg)
+
+        payload = bytes(data)
+        if payload:
+            self._queued_data.append(_QueuedDataChunk(payload, end_stream))
+        elif end_stream:
+            # An empty terminal chunk: it carries no payload, but it must
+            # still be emitted to actually end the stream.
+            self._queued_data.append(_QueuedDataChunk(b"", end_stream=True))
+        # A no-op queue_data(b"") with no end marker adds nothing; the stream
+        # remains schedulable only if it already had queued bytes.
+
+        if end_stream:
+            self._end_stream_queued = True
+
+    def _emit_queued_data(self, max_payload: int) -> tuple[list[Frame], int]:
+        """
+        Turn up to ``max_payload`` queued payload bytes into a single DATA
+        frame.
+
+        Emitting at most one frame per call keeps the connection scheduler's
+        fairness bookkeeping simple: each call corresponds to exactly one
+        scheduling decision on this stream.
+
+        A terminal empty chunk is emitted as a zero-length END_STREAM frame
+        without consuming any payload budget. Flow control is deducted for
+        the payload actually emitted only; the caller is responsible for
+        having verified that both windows permit it.
+
+        :returns: The frames emitted (zero or one) and the number of payload
+            bytes used.
+        """
+        if not self._queued_data:  # pragma: no cover
+            return [], 0
+
+        chunk = self._queued_data[0]
+
+        if chunk.remaining == 0:
+            # A zero-length chunk is always a queued END_STREAM marker:
+            # non-terminal empty chunks are never stored. It consumes no flow
+            # control, so it can be emitted even if the window is exhausted.
+            assert chunk.end_stream
+            self.state_machine.process_input(StreamInputs.SEND_DATA)
+            self.state_machine.process_input(StreamInputs.SEND_END_STREAM)
+            df = DataFrame(self.stream_id)
+            df.data = b""
+            df.flags.add("END_STREAM")
+            self._queued_data.popleft()
+            return [df], 0
+
+        if max_payload <= 0:
+            # No flow control budget: the stream cannot make progress. Do not
+            # emit a zero-length frame here, as that would spin.
+            return [], 0
+
+        take = min(chunk.remaining, max_payload)
+        payload = chunk.read(take)
+        final = chunk.remaining == 0
+
+        self.state_machine.process_input(StreamInputs.SEND_DATA)
+        df = DataFrame(self.stream_id)
+        df.data = payload
+        if final and chunk.end_stream:
+            self.state_machine.process_input(StreamInputs.SEND_END_STREAM)
+            df.flags.add("END_STREAM")
+
+        self.outbound_flow_control_window -= take
+        assert self.outbound_flow_control_window >= 0
+
+        if final:
+            self._queued_data.popleft()
+
+        self._data_bytes_scheduled += take
+        return [df], take
+
+    def discard_queued_data(self) -> None:
+        """
+        Drop all queued outbound DATA and any queued END_STREAM marker.
+
+        Called when the stream is reset, locally or remotely: nothing that was
+        queued may be emitted afterwards.
+        """
+        self._queued_data.clear()
+        self._end_stream_queued = True
 
     def advertise_alternative_service(self, field_value: bytes) -> list[Frame]:
         """

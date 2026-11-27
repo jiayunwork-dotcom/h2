@@ -1,6 +1,23 @@
 Release History
 ===============
 
+Unreleased
+----------
+
+**API Changes (Backward Compatible)**
+
+- Add a queued, weighted-fair scheduler for outbound DATA.
+  ``H2Connection.queue_data`` buffers payload per stream,
+  ``H2Connection.set_data_weight`` sets a per-stream scheduling weight
+  (1-256), and ``H2Connection.advance_data`` emits DATA frames up to a
+  payload-byte budget, slicing by both flow control windows and the maximum
+  frame size. Streams with an exhausted (or negative) window are skipped
+  without stalling the rest, and both windows are debited only for bytes
+  actually emitted. Delivery is per-stream in order, END_STREAM is only
+  attached to the final segment, and a local or remote reset discards anything
+  still queued. The legacy ``send_data``/``end_stream`` entry points share the
+  same per-stream ordering.
+
 4.3.0 (2025-08-23)
 ------------------
 
