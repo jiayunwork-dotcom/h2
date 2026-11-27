@@ -149,6 +149,30 @@ class H2Configuration:
         .. versionadded:: 2.6.0
 
     :type logger: ``logging.Logger``
+
+    :param max_inbound_header_list_size: An optional, per-stream soft quota
+        for the decompressed size of a single inbound header block, counted
+        as the sum of the name bytes, value bytes and 32 overhead bytes per
+        header field (the same accounting as
+        :func:`hpack.table.table_entry_size`).
+
+        Defaults to ``None``, which preserves the historical behaviour: an
+        oversized block raises a connection-level error and the whole
+        connection is closed. When set to a positive integer, a block whose
+        total cost is at most this value is accepted, while a block that
+        exceeds it is rejected for that stream only: h2 consumes the whole
+        block, keeps the shared HPACK dynamic table synchronized, emits no
+        header events for it and instead sends a RST_STREAM frame with error
+        code :data:`ENHANCE_YOUR_CALM <h2.errors.ErrorCodes.ENHANCE_YOUR_CALM>`.
+        Other streams, including their already-delivered events, are
+        unaffected.
+
+        This quota is local policy: unlike the SETTINGS_MAX_HEADER_LIST_SIZE
+        setting it is not advertised to the peer, and it does not replace the
+        connection-level decompression hard cap, which always remains in
+        force.
+
+    :type max_inbound_header_list_size: ``int`` or ``None``
     """
 
     client_side = _BooleanConfigOption("client_side")
@@ -168,15 +192,20 @@ class H2Configuration:
         "normalize_inbound_headers",
     )
 
-    def __init__(self,
-                 client_side: bool = True,
-                 header_encoding: bool | str | None = None,
-                 validate_outbound_headers: bool = True,
-                 normalize_outbound_headers: bool = True,
-                 split_outbound_cookies: bool = False,
-                 validate_inbound_headers: bool = True,
-                 normalize_inbound_headers: bool = True,
-                 logger: DummyLogger | OutputLogger | None = None) -> None:
+    # Keyword-only configuration surface, kept flat for backwards
+    # compatibility with the positional arguments of earlier releases.
+    def __init__(  # noqa: PLR0917
+        self,
+        client_side: bool = True,
+        header_encoding: bool | str | None = None,
+        validate_outbound_headers: bool = True,
+        normalize_outbound_headers: bool = True,
+        split_outbound_cookies: bool = False,
+        validate_inbound_headers: bool = True,
+        normalize_inbound_headers: bool = True,
+        logger: DummyLogger | OutputLogger | None = None,
+        max_inbound_header_list_size: int | None = None,
+    ) -> None:
         self.client_side = client_side
         self.header_encoding = header_encoding
         self.validate_outbound_headers = validate_outbound_headers
@@ -185,6 +214,26 @@ class H2Configuration:
         self.validate_inbound_headers = validate_inbound_headers
         self.normalize_inbound_headers = normalize_inbound_headers
         self.logger = logger or DummyLogger(__name__)
+        self.max_inbound_header_list_size = max_inbound_header_list_size
+
+    @property
+    def max_inbound_header_list_size(self) -> int | None:
+        """
+        The per-stream soft quota for the decompressed size of an inbound
+        header block, or ``None`` if stream-level rejection is disabled.
+        """
+        return self._max_inbound_header_list_size
+
+    @max_inbound_header_list_size.setter
+    def max_inbound_header_list_size(self, value: int | None) -> None:
+        if value is not None:
+            if isinstance(value, bool) or not isinstance(value, int):
+                msg = "max_inbound_header_list_size must be an int or None"
+                raise ValueError(msg)
+            if value <= 0:
+                msg = "max_inbound_header_list_size must be a positive integer"
+                raise ValueError(msg)
+        self._max_inbound_header_list_size = value
 
     @property
     def header_encoding(self) -> bool | str | None:

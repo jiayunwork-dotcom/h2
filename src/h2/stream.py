@@ -1436,6 +1436,57 @@ class H2Stream:
 
         return [], events
 
+    def reject_received_headers(self,
+                                error_code: ErrorCodes | int,
+                                ) -> tuple[list[Frame], list[Event]]:
+        """
+        Drive the stream to a locally-reset state after an inbound header
+        block was rejected without being delivered (for example because it
+        exceeded the per-stream header list quota).
+
+        Unlike :meth:`receive_headers`, this performs *no* header processing,
+        validation or content-length tracking and emits no request, response,
+        informational-response or trailer event. The stream's state machine
+        is moved through the ordinary ``RECV_HEADERS`` transition when its
+        state allows it, and then through ``SEND_RST_STREAM``; if the stream
+        was already closed the state machine is left untouched. Either way
+        the result is a RST_STREAM frame carrying ``error_code`` and, when
+        the reset is observable, a :class:`StreamReset` event.
+        """
+        self.config.logger.debug(
+            "Rejecting inbound header block on %r with error code: %d",
+            self, error_code,
+        )
+
+        stream_events: list[Event] = []
+        try:
+            # Drive the state through the ordinary header-reception
+            # transition, then a local reset. The events produced by the
+            # first transition are internal bookkeeping events and are
+            # deliberately discarded: nothing from a rejected block may be
+            # delivered to the application.
+            self.state_machine.process_input(StreamInputs.RECV_HEADERS)
+            self.state_machine.process_input(StreamInputs.SEND_RST_STREAM)
+            observable_reset = True
+        except ProtocolError:
+            # The stream is in a state that does not accept a header block
+            # (for example it already completed). It is (or will be) closed;
+            # simply emit the RST_STREAM without touching the state machine.
+            observable_reset = False
+
+        if observable_reset:
+            stream_events = [
+                StreamReset(
+                    stream_id=self.stream_id,
+                    error_code=error_code,
+                    remote_reset=False,
+                ),
+            ]
+
+        rsf = RstStreamFrame(self.stream_id)
+        rsf.error_code = error_code
+        return [rsf], stream_events
+
     def acknowledge_received_data(self, acknowledged_size: int) -> list[Frame]:
         """
         The user has informed us that they've processed some amount of data

@@ -393,3 +393,60 @@ a certain number of bytes have been freed up.
 
 For most applications, this method should be preferred to the manual flow
 control mechanism.
+
+Rejecting oversized header blocks per stream
+--------------------------------------------
+
+By default, when an inbound HPACK header block expands past the negotiated
+``SETTINGS_MAX_HEADER_LIST_SIZE`` connection-level limit, h2 raises a
+:class:`DenialOfServiceError <h2.exceptions.DenialOfServiceError>` and the
+whole HTTP/2 connection has to be closed: the hpack decoder has already
+partially mutated its dynamic table, so the compression context cannot be
+recovered.
+
+If you would rather keep the connection alive and isolate the offending
+stream, configure an additional *per-stream soft quota* on the
+:class:`H2Configuration <h2.config.H2Configuration>`:
+
+.. code-block:: python
+
+    import h2.config
+    import h2.connection
+
+    config = h2.config.H2Configuration(
+        client_side=False,
+        max_inbound_header_list_size=8192,
+    )
+    server = h2.connection.H2Connection(config=config)
+
+The quota counts the decompressed cost of a header block as the sum of
+each field's name bytes, value bytes and the 32-byte HPACK entry overhead
+(the same accounting as :func:`hpack.table.table_entry_size`). A block
+whose total cost is at most the quota is delivered normally. A block that
+crosses it is handled as a *stream error* instead:
+
+* the entire block is still consumed, through its final
+  ``END_HEADERS`` flag, and every HPACK dynamic-table mutation it contains
+  (incremental indexing and table-size updates) is applied, so the shared
+  compression context stays synchronized with the peer;
+* no header event (request, response, informational response, trailer or
+  pushed stream) is delivered for the block;
+* h2 emits a ``RST_STREAM`` frame carrying
+  :data:`ENHANCE_YOUR_CALM <h2.errors.ErrorCodes.ENHANCE_YOUR_CALM>` and
+  fires a :class:`StreamReset <h2.events.StreamReset>` event;
+* the rejected stream is closed, so any subsequent ``DATA`` (including an
+  ``END_STREAM`` marker) is suppressed rather than delivered;
+* every other stream, including events already delivered, is unaffected.
+
+The quota is local policy and is not signalled to the peer; it complements
+rather than replaces the connection-level decompression hard cap, which
+always remains in force. Likewise, the limit on the number of
+``CONTINUATION`` frames is unchanged: either of those conditions still
+closes the whole connection. A malformed block -- an invalid table index,
+a truncated literal or an illegal table-size update -- is also still a
+connection error, even if the malformed bytes appear after the block has
+already crossed the soft quota: compression errors are never silently
+reclassified as stream-level over-quota.
+
+When the option is left at its default of ``None``, h2 behaves exactly as
+it did before the option existed.

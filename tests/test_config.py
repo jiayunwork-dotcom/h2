@@ -141,3 +141,37 @@ class TestH2Config:
             assert "h2 (trace): This is a trace message 123.\n" in captured.err
         else:
             assert "h2 (trace): This is a trace message 123.\n" not in captured.err
+
+    @pytest.mark.parametrize("value", [0, -1, True, False, "100", 1.5])
+    def test_max_inbound_header_list_size_rejects_bad_values_init(
+        self, value,
+    ) -> None:
+        """
+        The per-stream header list quota must be None or a positive int.
+        """
+        with pytest.raises(ValueError):
+            h2.config.H2Configuration(max_inbound_header_list_size=value)
+
+    @pytest.mark.parametrize("value", [0, -1, True, False, "100", 1.5])
+    def test_max_inbound_header_list_size_rejects_bad_values_attr(
+        self, value,
+    ) -> None:
+        config = h2.config.H2Configuration()
+        with pytest.raises(ValueError):
+            config.max_inbound_header_list_size = value
+
+    @pytest.mark.parametrize("value", [None, 1, 2**31 - 1])
+    def test_max_inbound_header_list_size_accepts_good_values_init(
+        self, value,
+    ) -> None:
+        config = h2.config.H2Configuration(
+            max_inbound_header_list_size=value,
+        )
+        assert config.max_inbound_header_list_size == value
+
+    def test_max_inbound_header_list_size_defaults_to_none(self) -> None:
+        """
+        The stream-level header quota is opt-in and disabled by default.
+        """
+        config = h2.config.H2Configuration()
+        assert config.max_inbound_header_list_size is None

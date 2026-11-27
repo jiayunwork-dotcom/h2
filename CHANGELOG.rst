@@ -17,6 +17,21 @@ Unreleased
   attached to the final segment, and a local or remote reset discards anything
   still queued. The legacy ``send_data``/``end_stream`` entry points share the
   same per-stream ordering.
+- Add the ``max_inbound_header_list_size`` option to ``H2Configuration``.
+  When set to a positive integer, an inbound header block (HEADERS or
+  PUSH_PROMISE, including informational and trailer blocks) whose
+  decompressed cost exceeds the value is rejected for that stream only: the
+  whole block is still consumed, all HPACK dynamic-table mutations are
+  applied so the shared compression context stays synchronized, no header
+  events are delivered and h2 emits a RST_STREAM with
+  ``ENHANCE_YOUR_CALM`` instead of closing the connection. Other streams,
+  including already-delivered events, are unaffected. Retained header
+  storage stays bounded by the quota, even for blocks containing hundreds
+  of thousands of fields. Malformed blocks (invalid indices, truncated
+  literals or illegal table-size updates) and the existing connection-level
+  decompression hard cap and continuation-frame limit remain connection
+  errors, including when they occur inside an already-rejected block. The
+  option defaults to ``None``, which preserves the previous behaviour.
 
 4.3.0 (2025-08-23)
 ------------------

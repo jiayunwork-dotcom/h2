@@ -62,6 +62,7 @@ from .exceptions import (
     TooManyStreamsError,
 )
 from .frame_buffer import FrameBuffer
+from .header_block import DecodedHeaderBlock, decode_header_block
 from .settings import ChangedSetting, SettingCodes, Settings
 from .stream import H2Stream, StreamClosedBy
 from .utilities import SizeLimitDict, guard_increment_window
@@ -70,7 +71,7 @@ from .windows import WindowManager
 if TYPE_CHECKING:  # pragma: no cover
     from collections.abc import Iterable
 
-    from hpack.struct import Header, HeaderWeaklyTyped
+    from hpack.struct import HeaderWeaklyTyped
 
 
 class ConnectionState(Enum):
@@ -1895,8 +1896,15 @@ class H2Connection:
 
         # Let's decode the headers. We handle headers as bytes internally up
         # until we hang them off the event, at which point we may optionally
-        # convert them to unicode.
-        headers = _decode_headers(self.decoder, frame.data)
+        # convert them to unicode. When a per-stream soft quota is enabled
+        # the block may come back rejected: it is fully consumed and the
+        # compression context is synchronized, but no header events are
+        # delivered and the stream is reset instead.
+        decoded = _decode_header_block(
+            self.decoder,
+            frame.data,
+            self.config.max_inbound_header_list_size,
+        )
 
         events = self.state_machine.process_input(
             ConnectionInputs.RECV_HEADERS,
@@ -1904,8 +1912,28 @@ class H2Connection:
         stream = self._get_or_create_stream(
             frame.stream_id, AllowedStreamIDs(not self.config.client_side),
         )
+
+        if decoded.rejected:
+            self.config.logger.debug(
+                "Header block on stream %d exceeded the per-stream header "
+                "list quota; resetting the stream", frame.stream_id,
+            )
+            frames, stream_events = stream.reject_received_headers(
+                ErrorCodes.ENHANCE_YOUR_CALM,
+            )
+            self._discard_queued_stream_data(stream)
+
+            # Priority information is stream metadata rather than a header
+            # event, so it is still processed when present, including its
+            # self-dependency validation.
+            if "PRIORITY" in frame.flags:
+                _, p_events = self._receive_priority_frame(frame)
+                stream_events.extend(p_events)
+
+            return frames, events + stream_events
+
         frames, stream_events = stream.receive_headers(
-            headers,
+            decoded.headers,
             "END_STREAM" in frame.flags,
             self.config.header_encoding,
         )
@@ -1929,11 +1957,31 @@ class H2Connection:
             msg = "Received pushed stream"
             raise ProtocolError(msg)
 
-        pushed_headers = _decode_headers(self.decoder, frame.data)
+        decoded = _decode_header_block(
+            self.decoder,
+            frame.data,
+            self.config.max_inbound_header_list_size,
+        )
 
         events = self.state_machine.process_input(
             ConnectionInputs.RECV_PUSH_PROMISE,
         )
+
+        # A PUSH_PROMISE header block that crosses the soft quota is a stream
+        # error on the promised stream, just like an oversized HEADERS block:
+        # the promised stream is never created, no PushedStreamReceived event
+        # is delivered and we reset it with ENHANCE_YOUR_CALM. The block has
+        # still been fully consumed and the shared dynamic table kept in sync.
+        if decoded.rejected:
+            self.config.logger.debug(
+                "Pushed header block on stream %d exceeded the per-stream "
+                "header list quota; resetting promised stream %d",
+                frame.stream_id, frame.promised_stream_id,
+            )
+            rst_frame = RstStreamFrame(frame.promised_stream_id)
+            rst_frame.error_code = ErrorCodes.ENHANCE_YOUR_CALM
+            frames: list[Frame] = [rst_frame]
+            return frames, events
 
         try:
             stream = self._get_stream_by_id(frame.stream_id)
@@ -1968,7 +2016,7 @@ class H2Connection:
         try:
             frames, stream_events = stream.receive_push_promise_in_band(
                 frame.promised_stream_id,
-                pushed_headers,
+                decoded.headers,
                 self.config.header_encoding,
             )
         except StreamClosedError:
@@ -1983,7 +2031,7 @@ class H2Connection:
             frame.promised_stream_id, AllowedStreamIDs.EVEN,
         )
         self.streams[frame.promised_stream_id] = new_stream
-        new_stream.remotely_pushed(pushed_headers)
+        new_stream.remotely_pushed(decoded.headers)
 
         return frames, events + stream_events
 
@@ -2388,25 +2436,32 @@ def _add_frame_priority(frame: PriorityFrame | HeadersFrame,
     return frame
 
 
-def _decode_headers(decoder: Decoder, encoded_header_block: bytes) -> Iterable[Header]:
+def _decode_header_block(
+    decoder: Decoder,
+    encoded_header_block: bytes,
+    soft_limit: int | None,
+) -> DecodedHeaderBlock:
     """
-    Decode a HPACK-encoded header block, translating HPACK exceptions into
-    sensible h2 errors.
+    Decode a complete, assembled HPACK header block with the optional
+    per-stream soft quota, translating hpack exceptions into h2 errors.
 
-    This only ever returns bytestring headers: h2 may emit them as
-    unicode later, but internally it processes them as bytestrings only.
+    A block rejected for exceeding the soft quota is returned with
+    ``rejected=True``: it has been consumed in full and the dynamic table is
+    synchronized, so the caller can handle it as a stream error. Hard-cap and
+    compression failures keep their connection-level semantics.
     """
     try:
-        return decoder.decode(encoded_header_block, raw=True)
+        return decode_header_block(
+            decoder, encoded_header_block, soft_limit=soft_limit,
+        )
     except OversizedHeaderListError as e:
-        # This is a symptom of a HPACK bomb attack: the user has
-        # disregarded our requirements on how large a header block we'll
-        # accept.
+        # The connection-level decompression hard cap was hit. This remains
+        # a HPACK-bomb style connection error even when a soft quota is set.
         msg = f"Oversized header block: {e}"
         raise DenialOfServiceError(msg) from e
     except (HPACKError, IndexError, TypeError, UnicodeDecodeError) as e:
-        # We should only need HPACKError here, but versions of HPACK older
-        # than 2.1.0 throw all three others as well. For maximum
-        # compatibility, catch all of them.
+        # A malformed block (invalid index, truncated literal, illegal table
+        # size update, ...) is a compression/connection error whether or not
+        # the block had already crossed the soft quota.
         msg = f"Error decoding header block: {e}"
         raise ProtocolError(msg) from e
