@@ -18,6 +18,24 @@ Unreleased
   still queued. The legacy ``send_data``/``end_stream`` entry points share the
   same per-stream ordering.
 
+**Bugfixes**
+
+- Make outbound header-block sending atomic. ``H2Connection.send_headers`` and
+  ``H2Connection.push_stream`` now only take effect when they return normally.
+  If header iteration, validation, encoding or the priority check raises, no
+  shared state changes: the HPACK dynamic table and any pending table-size
+  update are restored, the connection and stream state machines are left in
+  their previous state, stream IDs (including promised stream IDs) are not
+  consumed, and no bytes are queued. Previously a rejected send could leave
+  encoder entries that a later header block referenced even though the peer
+  never received them, corrupting the compression context and causing the peer
+  to fail decoding subsequent requests; it could also strand a consumed push
+  ID. A failed send on an existing stream now leaves that same stream object in
+  its prior phase so it can be corrected and resent, and queued DATA on other
+  streams is preserved in order. Caller-supplied one-shot header iterators that
+  raise part-way through are handled the same way.
+
+
 4.3.0 (2025-08-23)
 ------------------
 

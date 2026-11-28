@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import base64
 import heapq
+from collections import deque
+from contextlib import contextmanager
 from enum import Enum, IntEnum
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any, Callable
@@ -68,7 +70,7 @@ from .utilities import SizeLimitDict, guard_increment_window
 from .windows import WindowManager
 
 if TYPE_CHECKING:  # pragma: no cover
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Iterator
 
     from hpack.struct import Header, HeaderWeaklyTyped
 
@@ -447,6 +449,120 @@ class H2Connection:
         self._data_to_send += b"".join(f.serialize() for f in frames)
         assert all(f.body_len <= self.max_outbound_frame_size for f in frames)
 
+    @contextmanager
+    def _sending_transaction(self) -> Iterator[Callable[[H2Stream], None]]:
+        """
+        Run a header-sending operation as a single all-or-nothing step.
+
+        A send is only considered to have happened if the method returns
+        normally. Encoding a header block mutates the shared HPACK encoder,
+        validating one mutates nothing, and both the connection and stream
+        state machines tend to be advanced *before* the header block is built
+        (because encoding is irreversible). If any of that work raises, the
+        connection must be left exactly as it was: no half-applied compression
+        table update, no stream state change, no consumed stream ID, and no
+        bytes queued for the wire.
+
+        This context manager snapshots the encoder, the connection state, the
+        stream-ID watermarks and the outbound buffer on entry, and restores
+        them if the body raises. Streams must be registered for rollback via
+        the yielded ``watch`` callable *before* they are mutated: this keeps
+        the snapshot cost proportional to the streams a single send touches,
+        and means a stream that already existed is restored in place (the same
+        object the caller holds) rather than being recreated.
+        """
+        encoder = self.encoder
+        header_table = encoder.header_table
+        saved_entries = deque(header_table.dynamic_entries)
+        saved_table_state = (
+            header_table._current_size,
+            header_table.resized,
+            header_table._maxsize,
+        )
+        saved_size_changes = list(encoder.table_size_changes)
+
+        saved_conn_state = self.state_machine.state
+        saved_highest_outbound = self.highest_outbound_stream_id
+        saved_highest_inbound = self.highest_inbound_stream_id
+        saved_buffered_bytes = len(self._data_to_send)
+        known_stream_ids = set(self.streams)
+        snapshots: dict[int, dict[str, Any]] = {}
+
+        def watch(stream: H2Stream) -> None:
+            if stream.stream_id in snapshots:
+                return
+            sm = stream.state_machine
+            snapshots[stream.stream_id] = {
+                "stream": stream,
+                "sm_state": sm.state,
+                "sm_client": sm.client,
+                "sm_headers_sent": sm.headers_sent,
+                "sm_trailers_sent": sm.trailers_sent,
+                "sm_headers_received": sm.headers_received,
+                "sm_trailers_received": sm.trailers_received,
+                "sm_stream_closed_by": sm.stream_closed_by,
+                "request_method": stream.request_method,
+                "authority": stream._authority,
+                "outbound_window": stream.outbound_flow_control_window,
+                "queued_data": deque(stream._queued_data),
+                "end_stream_queued": stream._end_stream_queued,
+                "data_bytes_scheduled": stream._data_bytes_scheduled,
+            }
+
+        try:
+            yield watch
+        except BaseException:
+            # Put the HPACK encoder back exactly as it was, including any
+            # pending dynamic table size updates that still had to be
+            # signalled on the wire.
+            header_table.dynamic_entries.clear()
+            header_table.dynamic_entries.extend(saved_entries)
+            (
+                header_table._current_size,
+                header_table.resized,
+                header_table._maxsize,
+            ) = saved_table_state
+            encoder.table_size_changes = list(saved_size_changes)
+
+            # Undo connection-level state and stream-ID consumption.
+            self.state_machine.state = saved_conn_state
+            self.highest_outbound_stream_id = saved_highest_outbound
+            self.highest_inbound_stream_id = saved_highest_inbound
+
+            # Drop any bytes this send appended; pre-existing buffered bytes
+            # are kept untouched.
+            del self._data_to_send[saved_buffered_bytes:]
+
+            # Forget streams that this send created: their IDs become
+            # available again for a later retry.
+            for stream_id in set(self.streams) - known_stream_ids:
+                del self.streams[stream_id]
+
+            # Restore every pre-existing stream this send touched, in place.
+            for stream_id, snapshot in snapshots.items():
+                if stream_id not in known_stream_ids:
+                    continue
+                stream = snapshot["stream"]
+                sm = stream.state_machine
+                sm.state = snapshot["sm_state"]
+                sm.client = snapshot["sm_client"]
+                sm.headers_sent = snapshot["sm_headers_sent"]
+                sm.trailers_sent = snapshot["sm_trailers_sent"]
+                sm.headers_received = snapshot["sm_headers_received"]
+                sm.trailers_received = snapshot["sm_trailers_received"]
+                sm.stream_closed_by = snapshot["sm_stream_closed_by"]
+                stream.request_method = snapshot["request_method"]
+                stream._authority = snapshot["authority"]
+                stream.outbound_flow_control_window = snapshot[
+                    "outbound_window"
+                ]
+                stream._queued_data = snapshot["queued_data"]
+                stream._end_stream_queued = snapshot["end_stream_queued"]
+                stream._data_bytes_scheduled = snapshot[
+                    "data_bytes_scheduled"
+                ]
+            raise
+
     def _open_streams(self, remainder: int) -> int:
         """
         A common method of counting number of open streams. Returns the number
@@ -824,40 +940,45 @@ class H2Connection:
                 msg = f"Max outbound streams is {max_open_streams}, {value} open"
                 raise TooManyStreamsError(msg)
 
-        self.state_machine.process_input(ConnectionInputs.SEND_HEADERS)
-        stream = self._get_or_create_stream(
-            stream_id, AllowedStreamIDs(self.config.client_side),
-        )
+        # Everything below is a single all-or-nothing operation: if validating
+        # or encoding the header block (or any later step) fails, no shared
+        # state may change and no bytes may be queued.
+        with self._sending_transaction() as watch:
+            self.state_machine.process_input(ConnectionInputs.SEND_HEADERS)
+            stream = self._get_or_create_stream(
+                stream_id, AllowedStreamIDs(self.config.client_side),
+            )
+            watch(stream)
 
-        frames: list[Frame] = []
-        frames.extend(stream.send_headers(
-            headers, self.encoder, end_stream,
-        ))
+            frames: list[Frame] = []
+            frames.extend(stream.send_headers(
+                headers, self.encoder, end_stream,
+            ))
 
-        # We may need to send priority information.
-        priority_present = (
-            (priority_weight is not None) or
-            (priority_depends_on is not None) or
-            (priority_exclusive is not None)
-        )
-
-        if priority_present:
-            if not self.config.client_side:
-                msg = "Servers SHOULD NOT prioritize streams."
-                raise RFC1122Error(msg)
-
-            headers_frame = frames[0]
-            assert isinstance(headers_frame, HeadersFrame)
-
-            headers_frame.flags.add("PRIORITY")
-            frames[0] = _add_frame_priority(
-                headers_frame,
-                priority_weight,
-                priority_depends_on,
-                priority_exclusive,
+            # We may need to send priority information.
+            priority_present = (
+                (priority_weight is not None) or
+                (priority_depends_on is not None) or
+                (priority_exclusive is not None)
             )
 
-        self._prepare_for_sending(frames)
+            if priority_present:
+                if not self.config.client_side:
+                    msg = "Servers SHOULD NOT prioritize streams."
+                    raise RFC1122Error(msg)
+
+                headers_frame = frames[0]
+                assert isinstance(headers_frame, HeadersFrame)
+
+                headers_frame.flags.add("PRIORITY")
+                frames[0] = _add_frame_priority(
+                    headers_frame,
+                    priority_weight,
+                    priority_depends_on,
+                    priority_exclusive,
+                )
+
+            self._prepare_for_sending(frames)
 
     def send_data(self,
                   stream_id: int,
@@ -1279,28 +1400,36 @@ class H2Connection:
             msg = "Remote peer has disabled stream push"
             raise ProtocolError(msg)
 
-        self.state_machine.process_input(ConnectionInputs.SEND_PUSH_PROMISE)
-        stream = self._get_stream_by_id(stream_id)
+        # A PUSH_PROMISE consumes a promised stream ID and mutates both the
+        # related stream and the new stream. If building the header block
+        # fails, none of that may stick: the promised ID must stay reusable
+        # and the related stream must remain in its previous state.
+        with self._sending_transaction() as watch:
+            self.state_machine.process_input(
+                ConnectionInputs.SEND_PUSH_PROMISE,
+            )
+            stream = self._get_stream_by_id(stream_id)
+            watch(stream)
 
-        # We need to prevent users pushing streams in response to streams that
-        # they themselves have already pushed: see #163 and RFC 7540 § 6.6. The
-        # easiest way to do that is to assert that the stream_id is not even:
-        # this shortcut works because only servers can push and the state
-        # machine will enforce this.
-        if (stream_id % 2) == 0:
-            msg = "Cannot recursively push streams."
-            raise ProtocolError(msg)
+            # We need to prevent users pushing streams in response to streams
+            # that they themselves have already pushed: see #163 and RFC 7540
+            # § 6.6. The easiest way to do that is to assert that the
+            # stream_id is not even: this shortcut works because only servers
+            # can push and the state machine will enforce this.
+            if (stream_id % 2) == 0:
+                msg = "Cannot recursively push streams."
+                raise ProtocolError(msg)
 
-        new_stream = self._begin_new_stream(
-            promised_stream_id, AllowedStreamIDs.EVEN,
-        )
-        self.streams[promised_stream_id] = new_stream
+            new_stream = self._begin_new_stream(
+                promised_stream_id, AllowedStreamIDs.EVEN,
+            )
+            self.streams[promised_stream_id] = new_stream
 
-        frames = stream.push_stream_in_band(
-            promised_stream_id, request_headers, self.encoder,
-        )
-        new_frames = new_stream.locally_pushed()
-        self._prepare_for_sending(frames + new_frames)
+            frames = stream.push_stream_in_band(
+                promised_stream_id, request_headers, self.encoder,
+            )
+            new_frames = new_stream.locally_pushed()
+            self._prepare_for_sending(frames + new_frames)
 
     def ping(self, opaque_data: bytes | str) -> None:
         """
