@@ -11,6 +11,16 @@ dev
 **API Changes (Backward Compatible)**
 
 - Support for Python 3.15 has been added.
+- Add ``H2Configuration(strict_data_ack=True)`` and
+  ``H2Connection.acknowledge_data_event(event)`` for event-oriented,
+  out-of-order and duplicate-safe flow control acknowledgement. In strict
+  mode each original ``DataReceived`` event returns its
+  ``flow_controlled_length`` (including padding) to the connection and,
+  while the stream is not bidirectionally closed, to the stream; resets
+  refund the stream's outstanding total to the connection. The legacy
+  ``acknowledge_received_data`` and ``increment_flow_control_window``
+  methods raise ``ValueError`` in strict mode. The option defaults to
+  ``False`` and existing behaviour is unchanged.
 
 **Bugfixes**
 

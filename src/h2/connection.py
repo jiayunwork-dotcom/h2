@@ -34,6 +34,7 @@ from .errors import ErrorCodes, _error_code_from_int
 from .events import (
     AlternativeServiceAvailable,
     ConnectionTerminated,
+    DataReceived,
     Event,
     InformationalResponseReceived,
     PingAckReceived,
@@ -43,6 +44,7 @@ from .events import (
     RequestReceived,
     ResponseReceived,
     SettingsAcknowledged,
+    StreamReset,
     TrailersReceived,
     UnknownFrameReceived,
     WindowUpdated,
@@ -106,6 +108,50 @@ class ConnectionInputs(Enum):
 class AllowedStreamIDs(IntEnum):
     EVEN = 0
     ODD = 1
+
+
+#: Name of the private attribute carrying the strict-data-ack ticket on a
+#: :class:`DataReceived` event issued by a strict-mode connection.
+_STRICT_DATA_ACK_TICKET_ATTR = "_h2_strict_data_ack_ticket"
+
+
+class _StrictDataAckTicket:
+    """
+    Authentication token and receive-time accounting for one
+    :class:`DataReceived` event in ``strict_data_ack`` mode.
+
+    A ticket is attached directly to the exact event object returned by
+    :meth:`H2Connection.receive_data`. The connection never stores a ticket
+    (or the event, or its payload): the ticket is reachable only through the
+    event the application holds, so dropping the event releases everything
+    associated with it. The captured stream ID and flow-controlled length
+    are snapshotted here so that later mutation of the event's public fields
+    cannot change the acknowledgement.
+    """
+
+    __slots__ = (
+        "acknowledged",
+        "event_id",
+        "flow_controlled_length",
+        "stream_id",
+        "token",
+    )
+
+    def __init__(self,
+                 token: object,
+                 event: DataReceived,
+                 stream_id: int,
+                 flow_controlled_length: int) -> None:
+        # Per-connection secret: tickets minted by another connection carry a
+        # different token and are rejected.
+        self.token = token
+        # The identity of the exact original event object. A shallow or deep
+        # copy carries the same ticket but has a different ``id``, and a
+        # reconstructed event has no ticket at all.
+        self.event_id = id(event)
+        self.stream_id = stream_id
+        self.flow_controlled_length = flow_controlled_length
+        self.acknowledged = False
 
 
 class H2ConnectionStateMachine:
@@ -400,6 +446,21 @@ class H2Connection:
         self._inbound_flow_control_window_manager = WindowManager(
             max_window_size=self.local_settings.initial_window_size,
         )
+
+        # Strict data acknowledgement state.
+        #
+        # ``_strict_data_ack_token`` is a per-connection identity secret
+        # stamped into every acknowledgement ticket. It is a single object,
+        # not a registry of events.
+        self._strict_data_ack_token: object = object()
+
+        # Aggregate flow-controlled bytes received on each stream that have
+        # not yet been returned either by an event acknowledgement or by a
+        # reset refund. One entry per stream with outstanding bytes; entries
+        # are removed as soon as the total reaches zero. This deliberately
+        # stores no events, tickets, or payloads and does not grow with the
+        # number of acknowledged or reset events.
+        self._strict_data_unacked: dict[int, int] = {}
 
         # When in doubt use dict-dispatch.
         self._frame_dispatch_table: dict[type[Frame], Callable] = {  # type: ignore
@@ -949,6 +1010,14 @@ class H2Connection:
         :returns: Nothing
         :raises: ``ValueError``
         """
+        if self.config.strict_data_ack:
+            msg = (
+                "increment_flow_control_window() cannot be used with "
+                "H2Configuration(strict_data_ack=True); acknowledge the "
+                "DataReceived event with acknowledge_data_event() instead"
+            )
+            raise ValueError(msg)
+
         if not (1 <= increment <= self.MAX_WINDOW_INCREMENT):
             msg = f"Flow control increment must be between 1 and {self.MAX_WINDOW_INCREMENT}"
             raise ValueError(msg)
@@ -1073,6 +1142,13 @@ class H2Connection:
         self.state_machine.process_input(ConnectionInputs.SEND_RST_STREAM)
         stream = self._get_stream_by_id(stream_id)
         frames = stream.reset_stream(error_code)
+
+        if self.config.strict_data_ack:
+            # The reset closes the stream now: return the total of the
+            # stream's still-unconfirmed DATA bytes to the connection. The
+            # RST_STREAM frame itself is unaffected.
+            frames.extend(self._strict_refund_unacked_on_reset(stream_id))
+
         self._prepare_for_sending(frames)
 
     def close_connection(self,
@@ -1360,6 +1436,14 @@ class H2Connection:
         :returns: Nothing
         :rtype: ``None``
         """
+        if self.config.strict_data_ack:
+            msg = (
+                "acknowledge_received_data() cannot be used with "
+                "H2Configuration(strict_data_ack=True); call "
+                "acknowledge_data_event() with the DataReceived event instead"
+            )
+            raise ValueError(msg)
+
         self.config.logger.debug(
             "Ack received data on stream ID %d with size %d",
             stream_id, acknowledged_size,
@@ -1394,6 +1478,212 @@ class H2Connection:
                 )
 
         self._prepare_for_sending(frames)
+
+    def acknowledge_data_event(self, event: DataReceived) -> bool:
+        """
+        Confirm that a :class:`DataReceived <h2.events.DataReceived>` event
+        returned by :meth:`receive_data` has been processed, and return its
+        flow-controlled quota to the peer.
+
+        This is the acknowledgement entry point used when the connection was
+        configured with ``H2Configuration(strict_data_ack=True)``. It accepts
+        only the exact original event object returned by this connection's
+        own :meth:`receive_data`: hand-built events, copies (including
+        ``copy.copy``/``copy.deepcopy`` and :func:`dataclasses.replace`),
+        and events issued by another connection all raise :class:`ValueError`
+        without changing any window or queued frame.
+
+        Confirmations may be issued in any order, including after the
+        ``END_STREAM`` flag has closed the receiving side of the stream, and
+        they use the stream ID and ``flow_controlled_length`` (including
+        padding) captured when the event was received; mutating the event
+        afterwards has no effect.
+
+        The first confirmation of an event returns ``True`` and immediately
+        returns the event's full flow-controlled length to the connection
+        window. While the stream has not yet been closed in both directions,
+        the same amount is also returned to the stream window. The resulting
+        ``WINDOW_UPDATE`` frames are available from :meth:`data_to_send`; an
+        amount of zero produces no frame.
+
+        Confirming the same event a second time, or confirming an event whose
+        stream has since been reset (locally or by the peer), returns
+        ``False`` and leaves both the windows and the outbound buffer
+        untouched.
+
+        When ``strict_data_ack`` is not enabled on the configuration, calling
+        this method raises :class:`ValueError`.
+
+        :param event: The exact :class:`DataReceived <h2.events.DataReceived>`
+            event returned by this connection's :meth:`receive_data`.
+        :type event: :class:`DataReceived <h2.events.DataReceived>`
+        :returns: ``True`` if this is the first valid confirmation of the
+            event; ``False`` if the event was already confirmed or its stream
+            was reset.
+        :rtype: ``bool``
+        :raises: :class:`ValueError`: if strict data acknowledgement is not
+            enabled, or if ``event`` is not an original event of this
+            connection.
+        """
+        if not self.config.strict_data_ack:
+            msg = (
+                "acknowledge_data_event() requires "
+                "H2Configuration(strict_data_ack=True)"
+            )
+            raise ValueError(msg)
+
+        ticket = getattr(event, _STRICT_DATA_ACK_TICKET_ATTR, None)
+        if (
+            not isinstance(event, DataReceived)
+            or not isinstance(ticket, _StrictDataAckTicket)
+            or ticket.token is not self._strict_data_ack_token
+            or ticket.event_id != id(event)
+        ):
+            msg = (
+                "acknowledge_data_event() only accepts the original "
+                "DataReceived object returned by this connection's "
+                "receive_data()"
+            )
+            # The specification requires ValueError (not TypeError) for all
+            # unaccepted events, including wrong types and copies.
+            raise ValueError(msg)
+
+        if ticket.acknowledged:
+            self.config.logger.debug(
+                "Duplicate strict data acknowledgement for event on stream %d",
+                ticket.stream_id,
+            )
+            return False
+
+        if self._strict_stream_closed_by_reset(ticket.stream_id):
+            self.config.logger.debug(
+                "Strict data acknowledgement for event on reset stream %d "
+                "is ignored",
+                ticket.stream_id,
+            )
+            return False
+
+        stream_id = ticket.stream_id
+        acknowledged_length = ticket.flow_controlled_length
+        frames: list[Frame] = []
+
+        if acknowledged_length > 0:
+            # Return the connection-level quota first, unconditionally: the
+            # connection window outlives any individual stream, including one
+            # that has already been normally closed and cleaned up.
+            self._inbound_flow_control_window_manager.window_opened(
+                acknowledged_length,
+            )
+            connection_update = WindowUpdateFrame(0)
+            connection_update.window_increment = acknowledged_length
+            frames.append(connection_update)
+
+            stream = self.streams.get(stream_id)
+            if stream is not None and stream.open:
+                # The stream is still open in at least one direction, so its
+                # own receive window is returned as well. Once the stream is
+                # bidirectionally closed (or has been removed from
+                # ``self.streams`` during cleanup) only the connection quota
+                # is returned.
+                stream._inbound_window_manager.window_opened(
+                    acknowledged_length,
+                )
+                stream_update = WindowUpdateFrame(stream_id)
+                stream_update.window_increment = acknowledged_length
+                frames.append(stream_update)
+
+        self._prepare_for_sending(frames)
+
+        ticket.acknowledged = True
+        self._strict_record_event_acknowledged(stream_id, acknowledged_length)
+
+        self.config.logger.debug(
+            "Strict acknowledgement returned %d flow-controlled bytes on "
+            "stream %d",
+            acknowledged_length, stream_id,
+        )
+        return True
+
+    def _strict_register_data_event(self,
+                                     stream_id: int,
+                                     event: DataReceived,
+                                     flow_controlled_length: int) -> None:
+        """
+        Stamp a freshly issued ``DataReceived`` event with its acknowledgement
+        ticket and add its flow-controlled length to the stream's pending
+        total.
+
+        The connection retains only the aggregate per-stream total here; the
+        ticket lives on the event itself and no strong reference to the
+        event or its payload is kept.
+        """
+        ticket = _StrictDataAckTicket(
+            token=self._strict_data_ack_token,
+            event=event,
+            stream_id=stream_id,
+            flow_controlled_length=flow_controlled_length,
+        )
+        setattr(event, _STRICT_DATA_ACK_TICKET_ATTR, ticket)
+        self._strict_data_unacked[stream_id] = (
+            self._strict_data_unacked.get(stream_id, 0)
+            + flow_controlled_length
+        )
+
+    def _strict_record_event_acknowledged(self,
+                                          stream_id: int,
+                                          flow_controlled_length: int) -> None:
+        """
+        Remove one event's length from the stream's pending unacked total.
+        The per-stream entry is deleted once nothing remains outstanding.
+        """
+        remaining = self._strict_data_unacked.get(stream_id, 0)
+        remaining -= flow_controlled_length
+        if remaining > 0:
+            self._strict_data_unacked[stream_id] = remaining
+        else:
+            # The total can never go negative because each event is confirmed
+            # at most once and reset refunds only the current total.
+            self._strict_data_unacked.pop(stream_id, None)
+
+    def _strict_refund_unacked_on_reset(
+            self, stream_id: int) -> list[WindowUpdateFrame]:
+        """
+        Refund the total flow-controlled length of the stream's unconfirmed
+        DATA events to the connection when the stream is reset.
+
+        Returns the connection ``WINDOW_UPDATE`` frame to queue (an empty list
+        when the total is zero). The pending ledger entry is consumed so a
+        second reset (local and remote racing) cannot refund twice.
+        """
+        total = self._strict_data_unacked.pop(stream_id, 0)
+        if total <= 0:
+            return []
+
+        self._inbound_flow_control_window_manager.window_opened(total)
+        frame = WindowUpdateFrame(0)
+        frame.window_increment = total
+        self.config.logger.debug(
+            "Reset of stream %d refunds %d unacknowledged bytes to the "
+            "connection window",
+            stream_id, total,
+        )
+        return [frame]
+
+    def _strict_stream_closed_by_reset(self, stream_id: int) -> bool:
+        """
+        Return whether the stream was closed by a local or remote RST_STREAM,
+        including after its ``H2Stream`` object has been cleaned up into
+        ``_closed_streams``.
+        """
+        stream = self.streams.get(stream_id)
+        if stream is not None:
+            closed_by = stream.closed_by
+        else:
+            closed_by = self._closed_streams.get(stream_id)
+        return closed_by in (
+            StreamClosedBy.SEND_RST_STREAM,
+            StreamClosedBy.RECV_RST_STREAM,
+        )
 
     def data_to_send(self, amount: int | None = None) -> bytes:
         """
@@ -1758,6 +2048,18 @@ class H2Connection:
             # internal state.
             return self._handle_data_on_closed_stream(events, e, frame)
 
+        if self.config.strict_data_ack:
+            # Stamp the exact DataReceived event(s) and account for their
+            # flow-controlled length until they are acknowledged or the
+            # stream is reset.
+            for stream_event in stream_events:
+                if isinstance(stream_event, DataReceived):
+                    self._strict_register_data_event(
+                        frame.stream_id,
+                        stream_event,
+                        flow_controlled_length,
+                    )
+
         return frames, events + stream_events
 
     def _receive_settings_frame(self, frame: SettingsFrame) -> tuple[list[Frame], list[Event]]:
@@ -1862,6 +2164,20 @@ class H2Connection:
             stream_events: list[Event] = []
         else:
             stream_frames, stream_events = stream.stream_reset(frame)
+
+            if self.config.strict_data_ack and any(
+                isinstance(stream_event, StreamReset)
+                for stream_event in stream_events
+            ):
+                # This RST_STREAM is the transition that closes the stream:
+                # return the total of its unconfirmed DATA bytes to the
+                # connection in a single WINDOW_UPDATE (or nothing if the
+                # total is zero). Any DATA event returned earlier in the same
+                # receive_data() call is now invalid: a later
+                # acknowledge_data_event() returns False.
+                stream_frames.extend(
+                    self._strict_refund_unacked_on_reset(frame.stream_id),
+                )
 
         return stream_frames, events + stream_events
 

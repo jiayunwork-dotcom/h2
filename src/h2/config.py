@@ -142,6 +142,37 @@ class H2Configuration:
 
     :type normalize_inbound_headers: ``bool``
 
+    :param strict_data_ack: When ``True``, flow control quota for received
+        ``DATA`` frames is returned exclusively through
+        :meth:`H2Connection.acknowledge_data_event
+        <h2.connection.H2Connection.acknowledge_data_event>`, which confirms
+        the exact :class:`DataReceived <h2.events.DataReceived>` event
+        returned by :meth:`H2Connection.receive_data
+        <h2.connection.H2Connection.receive_data>`. Each first confirmation
+        returns the event's full flow-controlled length (including padding)
+        to both the connection and, while the stream is not yet
+        bidirectionally closed, the stream window. Confirmations may arrive
+        out of order and may be repeated: the first returns ``True`` and
+        later ones return ``False`` without touching the windows or queuing
+        frames. Streams reset locally or by a peer ``RST_STREAM``
+        immediately return the total of their still-unconfirmed bytes to
+        the connection.
+
+        When this option is enabled, the legacy
+        :meth:`H2Connection.acknowledge_received_data
+        <h2.connection.H2Connection.acknowledge_received_data>` and
+        :meth:`H2Connection.increment_flow_control_window
+        <h2.connection.H2Connection.increment_flow_control_window>` methods
+        raise :class:`ValueError`. It defaults to ``False``, in which case
+        all previous flow control behaviour is unchanged and calling
+        :meth:`H2Connection.acknowledge_data_event
+        <h2.connection.H2Connection.acknowledge_data_event>` raises
+        :class:`ValueError`.
+
+        .. versionadded:: 4.5.0
+
+    :type strict_data_ack: ``bool``
+
     :param logger: A logger that conforms to the requirements for this module,
         those being no I/O and no context switches, which is needed in order
         to run in asynchronous operation.
@@ -167,6 +198,9 @@ class H2Configuration:
     normalize_inbound_headers = _BooleanConfigOption(
         "normalize_inbound_headers",
     )
+    strict_data_ack = _BooleanConfigOption(
+        "strict_data_ack",
+    )
 
     def __init__(self,
                  client_side: bool = True,
@@ -176,6 +210,7 @@ class H2Configuration:
                  split_outbound_cookies: bool = False,
                  validate_inbound_headers: bool = True,
                  normalize_inbound_headers: bool = True,
+                 strict_data_ack: bool = False,
                  logger: DummyLogger | OutputLogger | None = None) -> None:
         self.client_side = client_side
         self.header_encoding = header_encoding
@@ -184,6 +219,7 @@ class H2Configuration:
         self.split_outbound_cookies = split_outbound_cookies
         self.validate_inbound_headers = validate_inbound_headers
         self.normalize_inbound_headers = normalize_inbound_headers
+        self.strict_data_ack = strict_data_ack
         self.logger = logger or DummyLogger(__name__)
 
     @property

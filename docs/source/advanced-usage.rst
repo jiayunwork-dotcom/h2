@@ -323,3 +323,95 @@ a certain number of bytes have been freed up.
 
 For most applications, this method should be preferred to the manual flow
 control mechanism.
+
+Strict Data Acknowledgement
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: 4.5.0
+
+The automatic strategy above is byte-oriented and coalesces acknowledgements:
+it is a good fit when your application processes data in order and only needs
+h2 to manage the window heuristically. Some applications instead hand each
+:class:`DataReceived <h2.events.DataReceived>` event to an independent
+consumer -- for example a gateway that distributes ``DATA`` frames across a
+pool of workers -- and completion reports can arrive out of order or be
+redelivered. For those applications h2 provides a stricter, event-oriented
+mode enabled with ``strict_data_ack``:
+
+.. code-block:: python
+
+    import h2.config
+    import h2.connection
+    import h2.events
+
+    config = h2.config.H2Configuration(
+        client_side=False,
+        strict_data_ack=True,
+    )
+    conn = h2.connection.H2Connection(config=config)
+    conn.initiate_connection()
+
+    # Feed bytes read from the socket into the connection and distribute the
+    # returned DataReceived events to your consumers.
+    for event in conn.receive_data(socket_data):
+        if isinstance(event, h2.events.DataReceived):
+            consumer_queue.put(event)
+
+    # A consumer reports that it has finished processing an event. Reports may
+    # arrive in any order and may be repeated (for example after a retry).
+    def on_consumer_done(event: h2.events.DataReceived) -> None:
+        first_ack = conn.acknowledge_data_event(event)
+        if first_ack:
+            # The event's full flow-controlled length (including padding) has
+            # been returned to the connection window and, while the stream is
+            # not yet closed in both directions, to the stream window too.
+            pass
+        else:
+            # Duplicate confirmation, or the stream was reset before the
+            # event was confirmed: no window change and no frame.
+            pass
+
+    # Any WINDOW_UPDATE frames produced by acknowledgements (and by reset
+    # refunds) are drained exactly like every other outbound frame.
+    socket.sendall(conn.data_to_send())
+
+The rules of this mode are deliberately strict:
+
+* :meth:`~h2.connection.H2Connection.acknowledge_data_event` accepts only the
+  exact :class:`DataReceived <h2.events.DataReceived>` object returned by this
+  connection's own :meth:`~h2.connection.H2Connection.receive_data`. Hand-built
+  events, copies (including :func:`copy.copy`, :func:`copy.deepcopy` and
+  :func:`dataclasses.replace`) and events produced by another connection raise
+  :class:`ValueError`, as does calling the method on a connection that was not
+  configured with ``strict_data_ack=True``.
+* The stream ID and ``flow_controlled_length`` (which includes padding) are
+  captured when the event is received; mutating the event afterwards has no
+  effect.
+* The first confirmation of an event returns ``True`` and immediately returns
+  that exact amount to the connection window. If the stream is still open in at
+  least one direction, the same amount is returned to the stream window as
+  well, so ``data_to_send()`` yields the corresponding ``WINDOW_UPDATE`` frames.
+  An amount of zero produces no frame. Confirming the same event again, or
+  confirming an event whose stream has since been reset, returns ``False``
+  without touching the windows or queuing frames.
+* Acknowledgement remains possible after a normal ``END_STREAM`` and even after
+  the stream has been closed in both directions and cleaned up; in the latter
+  case only the connection quota is returned.
+* When :meth:`~h2.connection.H2Connection.reset_stream` succeeds locally or a
+  peer ``RST_STREAM`` closes a stream, h2 immediately refunds the total of that
+  stream's still-unconfirmed bytes to the connection with a single
+  ``WINDOW_UPDATE`` on stream ``0`` (and sends no update when the total is
+  zero). This happens even if the application dropped the events and never
+  confirmed them, and any ``DataReceived`` event from a ``DATA`` frame processed
+  in the same :meth:`~h2.connection.H2Connection.receive_data` call as the reset
+  is invalidated. Other streams are unaffected.
+* In this mode the legacy
+  :meth:`~h2.connection.H2Connection.acknowledge_received_data` and
+  :meth:`~h2.connection.H2Connection.increment_flow_control_window` methods are
+  disabled and raise :class:`ValueError`, so quota can only be returned through
+  event confirmations and reset refunds.
+
+The connection does not retain references to acknowledged events or their
+payloads, and its per-stream bookkeeping is an aggregate pending total rather
+than a record per event; memory use therefore does not grow with the number of
+confirmed or reset events.

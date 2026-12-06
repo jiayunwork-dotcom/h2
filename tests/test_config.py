@@ -30,7 +30,17 @@ class TestH2Config:
         "normalize_outbound_headers",
         "validate_inbound_headers",
         "normalize_inbound_headers",
+        "strict_data_ack",
     ]
+
+    def test_strict_data_ack_defaults_to_disabled(self) -> None:
+        """
+        Strict data acknowledgement is opt-in and defaults to ``False``.
+        """
+        config = h2.config.H2Configuration()
+        assert config.strict_data_ack is False
+        config = h2.config.H2Configuration(strict_data_ack=True)
+        assert config.strict_data_ack is True
 
     @pytest.mark.parametrize("option_name", boolean_config_options)
     @pytest.mark.parametrize("value", [None, "False", 1])
